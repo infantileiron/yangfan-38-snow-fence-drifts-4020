@@ -17,3 +17,9 @@ class Stage(str, Enum):
 class Decision(str, Enum):
     APPROVE = "approve"
     HOLD = "hold"
+
+
+class OrderStatus(str, Enum):
+    ISSUED = "issued"
+    PARTIAL = "partial"
+    COMPLETED = "completed"

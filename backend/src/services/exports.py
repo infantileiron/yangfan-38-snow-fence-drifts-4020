@@ -1,10 +1,12 @@
 from fastapi import HTTPException
 from fastapi.responses import FileResponse, Response
+from sqlalchemy import select
 
 from src.business.profile import PROFILE
 from src.config.settings import ARTIFACTS, Session
 from src.constants.workflow import Decision
-from src.services import reviews, runs
+from src.models.supplement import ReturnReading
+from src.services import reviews, runs, supplements
 from src.utils.csv_data import render_csv
 
 
@@ -39,4 +41,35 @@ def signed_download(run_id):
             "\ufeff" + contents,
             media_type="text/csv",
             headers={"Content-Disposition": f'attachment; filename="{run_id}-handoff.csv"'},
+        )
+
+
+def order_handoff_download(order_id):
+    """\u5df2\u53d1\u8865\u6d4b\u5355\u7684\u4ea4\u63a5\u660e\u7ec6\uff1a\u4fdd\u7559\u9996\u7b97\u9884\u6d4b\u5206\u6d41\uff0c\u5e76\u9644\u4e0a\u5df2\u56de\u4f20\u6df1\u5ea6\uff08\u82e5\u6709\uff09\u3002"""
+    with Session() as db:
+        order = supplements.get_order(db, order_id)
+        run = runs.require(db, order.run_id)
+        selected = set(order.samples or [])
+        returned = {
+            reading.sample_id: reading.depth_cm
+            for reading in db.scalars(
+                select(ReturnReading).where(ReturnReading.order_id == order.id)
+            )
+        }
+        rows = [
+            {
+                **row,
+                "reviewer": order.reviewer,
+                "review_note": order.note,
+                "returned_depth_cm": returned.get(row["sample_id"], ""),
+            }
+            for row in (run.result or {}).get("rows", [])
+            if row["sample_id"] in selected
+        ]
+        keys = result_keys() + ["reviewer", "review_note", "returned_depth_cm"]
+        contents = render_csv(rows, keys, protect=True)
+        return Response(
+            "\ufeff" + contents,
+            media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="{order.code}-handoff.csv"'},
         )

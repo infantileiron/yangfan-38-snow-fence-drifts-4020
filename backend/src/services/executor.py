@@ -5,7 +5,12 @@ from datetime import timedelta
 
 from sqlalchemy import and_, or_, select, update
 
-from src.business.algorithm import analyze
+from src.business.algorithm import (
+    BASELINE_MAE_LABEL,
+    COVERAGE_LABEL,
+    BLIND_MAE_LABEL,
+    analyze,
+)
 from src.business.profile import PROFILE
 from src.config.settings import ARTIFACTS, Session
 from src.constants.workflow import Stage
@@ -43,7 +48,24 @@ def claim():
         run.started_at = utcnow()
         run.attempts += 1
         dataset = db.get(Dataset, run.dataset_id)
-        return run.id, run.lease, run.parameter, dataset.rows
+        return (run.id, run.lease, run.parameter, dataset.rows, run.carries_metrics_from)
+
+
+def carried_blind_metrics(db, origin_run_id):
+    if not origin_run_id:
+        return None
+    origin = db.get(Run, origin_run_id)
+    if origin is None or not origin.result:
+        return None
+    by_label = {metric["label"]: metric["value"] for metric in origin.result.get("metrics", [])}
+    try:
+        return {
+            "mae": by_label[BLIND_MAE_LABEL],
+            "median_mae": by_label[BASELINE_MAE_LABEL],
+            "coverage": by_label[COVERAGE_LABEL],
+        }
+    except KeyError:
+        return None
 
 
 def verify_result(result):
@@ -62,12 +84,16 @@ def verify_result(result):
 
 
 def execute(job):
-    run_id, lease, parameter, rows = job
+    run_id, lease, parameter, rows, carries_from = job
+    carried = None
+    if carries_from:
+        with Session() as db:
+            carried = carried_blind_metrics(db, carries_from)
     artifact = None
     result = None
     error = None
     try:
-        result = verify_result(analyze(rows, parameter))
+        result = verify_result(analyze(rows, parameter, carried_metrics=carried))
         artifact = f"{run_id}-{lease}.csv"
         path = ARTIFACTS / artifact
         temporary = path.with_suffix(".tmp")

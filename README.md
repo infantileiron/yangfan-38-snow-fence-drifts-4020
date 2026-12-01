@@ -20,7 +20,11 @@
 | 雪深曲面重建 | `POST /api/runs` 提交异步计算，`GET /api/runs/{id}` 读取状态、结果和指标 |
 | 补测坐标预测 | `GET /api/domain/snow-transect-packets/{run_id}` 提供下游结构化数据，`GET /api/runs/{id}/csv` 导出明细 |
 | 样线补测包 | `POST /api/runs/{id}/review` 复核签发，`GET /api/runs/{id}/handoff.csv` 导出已签发项目 |
-| 审计 | `GET /api/audit` 读取导入、计算、签发、退回记录 |
+| 补测单 | `GET /api/supplement-orders` 已发补测单列表，`GET /api/supplement-orders/{id}` 详情（已签点逐点回传状态与批次），`GET /api/runs/{id}/supplement-order` 按计算单反查 |
+| 分批回传 | `POST /api/supplement-orders/{id}/returns` 交回 `{readings:[{sample_id,depth_cm}], idempotency_key?}`；`POST /api/supplement-orders/{id}/returns/csv` 交回 `sample_id,depth_cm` CSV；`POST /api/runs/{run_id}/returns` 为计算单入口 |
+| 回传重算与新走线 | 回传受理后读数并入实测点、生成新数据版本并自动入队重算；`GET /api/domain/snow-transect-packets/{run_id}` 按新区间重分流，`inherited_signed` 给出已签未回、留在原走线的点 |
+| 补测单导出 | `GET /api/supplement-orders/{id}/handoff.csv` 导出签发明细并附 `returned_depth_cm` |
+| 审计 | `GET /api/audit` 读取导入、计算、签发、回传、退回记录 |
 
 ## 模型与输入
 
@@ -79,6 +83,31 @@ curl -fsS http://127.0.0.1:19527/api/auth/login \
 4. 08:12 核对 YL-P01 在 35 m 样线下风 29 m，预测下界超过 70 cm。
 5. 08:20 将离开已测范围的 YL-P04 放入空白样带，YL-P03 维持巡点。
 6. 08:32 签发 YL-P01，测深员的 YL-T35 样线包中出现下风向 29 m 测点。
+
+## 补测回传班次
+
+签发即开具一张持久化的**补测单**（`supplement_orders`，一张计算单至多一张），单上记录全部已签点、首算参数与原分流快照；已发补测单在后续任何重算之后仍可经列表、详情与 CSV 导出查询。
+
+补测队按补测单分批交回已签点雪深：
+
+```bash
+curl -fsS http://127.0.0.1:19527/api/supplement-orders/<order_id>/returns \
+  -H "Authorization: Bearer <analyst-token>" -H 'Content-Type: application/json' \
+  -d '{"idempotency_key":"batch-20261129-01","readings":[{"sample_id":"YL-P01","depth_cm":87.4}]}'
+```
+
+业务规则与实现口径：
+
+- **只收已签点**：回传 `sample_id` 必须在补测单名单内，否则 422；雪深按 CSV 同口径限制 0–600 cm。
+- **重试不新增读数**：相同 `idempotency_key` 或相同归一化载荷指纹的重复提交直接回放首次受理结果（同一批次、同一重算单），不写新读数。
+- **同点两个深度拦下**：同一批内同点异深返回 422；跨批次对同一已回传点上报不同深度返回 409；相同深度按重试处理。数据库层以 `(order_id, sample_id)` 唯一约束兜底。
+- **并入重拟合、盲测沿用首算**：每批新读数把对应 `待补测` 行改为 `实测拟合` 并写入深度，生成内容哈希去重的新数据版本，自动入队一张新 Run。重算仍跑同一套 Matérn 流程，但三项盲测指标（MAE、中位数基线、95% 覆盖率）通过 `carries_metrics_from` 直接沿用首算结果，不再用扩大后的拟合集重新评定门槛。
+- **按新区间重分流**：新 Run 的结果行是剩余候选点在新 μ±1.96σ 区间下的重新分流；补测包 `recommended_order` 按新决策与区间宽度重排。
+- **已签未回留在原走线**：组装新补测包时，同谱系更早补测单中已签但尚无回传的点，以原决策任务（`task`）和原下风向顺序并入各样线 `signed_route`，条目标记 `route_source:"issued"` 并附 `order_id/order_code`，同时在顶层 `inherited_signed` 列出；已回传点转为实测点，不再出现在候选与走线中。
+- **中断可恢复**：重算复用 Run 队列的租约（10 分钟）、`skip_locked` 领取与最多 3 次尝试；worker 崩溃后租约过期的 `running` 单会被重新领取并整单重算，批次受理与数据版本在事务内落库，Redis 唤醒失败时 worker 轮询数据库兜底。
+- **签发时效**：每张 Run 带谱系根 `lineage_root` 与修订水位 `input_revision`（等于其并入的全局回传批次序号）。复核签发时若同谱系已有更新批次（`MAX(return_batches.seq) > run.input_revision`），该旧结果返回 409「已有更新的补测回传……不能签发」，必须基于最新回传重算后再签发。
+
+回传接口另挂有等价路径 `/api/survey-orders`、`/api/orders`、`/api/backfill-orders` 下的同名子资源，以及 `POST /api/runs/{run_id}/returns`、`POST /api/supplement-returns`（请求体带 `order_id`），便于不同接入方对接。
 
 ## 维护
 
